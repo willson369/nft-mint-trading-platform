@@ -2,7 +2,14 @@ services:
   redis:
     image: redis:7-alpine
     ports: ["6379:6379"]
-  # Production: replace internal/mq.Broker with RocketMQ SDK pointed at this cluster.
+  api:
+    build: .
+    ports: ["8080:8080"]
+    environment:
+      HTTP_ADDR: ":8080"
+      REDIS_ADDR: redis:6379
+    depends_on: [redis]
+  # Production: swap internal/mq.Broker for RocketMQ SDK against this cluster.
   rocketmq-namesrv:
     image: apache/rocketmq:5.1.4
     command: sh mqnamesrv

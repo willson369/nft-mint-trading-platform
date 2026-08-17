@@ -32,6 +32,7 @@ type Broker struct {
 	consumed atomic.Int64
 	failed   atomic.Int64
 	inflight atomic.Int64
+	oldest   atomic.Int64
 	wg       sync.WaitGroup
 }
 
@@ -52,6 +53,9 @@ func (b *Broker) Publish(msg Message) error {
 	select {
 	case b.ch <- msg:
 		b.produced.Add(1)
+		if b.oldest.Load() == 0 {
+			b.oldest.Store(msg.CreatedAt.UnixNano())
+		}
 		return nil
 	default:
 		return ErrQueueFull
@@ -76,6 +80,9 @@ func (b *Broker) StartConsumers(ctx context.Context, workers int, handler Consum
 						return
 					}
 					b.inflight.Add(1)
+					if b.Depth() == 0 {
+						b.oldest.Store(0)
+					}
 					err := handler(ctx, msg)
 					b.inflight.Add(-1)
 					if err != nil {
@@ -100,21 +107,26 @@ func (b *Broker) Wait() { b.wg.Wait() }
 func (b *Broker) Depth() int { return len(b.ch) }
 
 type Stats struct {
-	Produced int64
-	Consumed int64
-	Failed   int64
-	Depth    int
-	Inflight int64
+	Produced  int64
+	Consumed  int64
+	Failed    int64
+	Depth     int
+	Inflight  int64
+	OldestAge time.Duration
 }
 
 func (b *Broker) Stats() Stats {
-	return Stats{
+	st := Stats{
 		Produced: b.produced.Load(),
 		Consumed: b.consumed.Load(),
 		Failed:   b.failed.Load(),
 		Depth:    len(b.ch),
 		Inflight: b.inflight.Load(),
 	}
+	if o := b.oldest.Load(); o > 0 {
+		st.OldestAge = time.Since(time.Unix(0, o))
+	}
+	return st
 }
 
 // BacklogPressure waits until depth drops to <= target or timeout.

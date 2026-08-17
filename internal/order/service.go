@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/willson369/nft-mint-trading-platform/internal/catalog"
 	"github.com/willson369/nft-mint-trading-platform/internal/chain"
 	"github.com/willson369/nft-mint-trading-platform/internal/gateway"
 	"github.com/willson369/nft-mint-trading-platform/internal/identity"
@@ -20,25 +21,25 @@ import (
 const TopicMintOrder = "nft-mint-order"
 
 type PlaceRequest struct {
-	CollectionID string
-	UserID       string
-	RequestID    string
-	Qty          int64
-	MaxPerUser   int64
-	Fingerprint  string
-	IP           string
-	DeviceID     string
+	CollectionID string `json:"collectionId"`
+	UserID       string `json:"userId"`
+	RequestID    string `json:"requestId"`
+	Qty          int64  `json:"qty"`
+	MaxPerUser   int64  `json:"maxPerUser"`
+	Fingerprint  string `json:"fingerprint"`
+	IP           string `json:"ip"`
+	DeviceID     string `json:"deviceId"`
 }
 
 type PlaceResponse struct {
-	Accepted  bool
-	OrderID   string
-	LatencyMs int64
-	Reason    string
-	Remaining int64
+	Accepted  bool   `json:"accepted"`
+	OrderID   string `json:"orderId,omitempty"`
+	LatencyMs int64  `json:"latencyMs"`
+	Reason    string `json:"reason,omitempty"`
+	Remaining int64  `json:"remaining"`
 }
 
-// Service is the ideal hot path: identity → gate → Lua deduct → MQ.
+// Service is the ideal hot path: catalog window → identity → gate → Lua deduct → MQ.
 type Service struct {
 	Policy   policy.IdealDefaults
 	Gate     *gateway.Gate
@@ -46,6 +47,7 @@ type Service struct {
 	Broker   *mq.Broker
 	Identity *identity.Directory
 	Registry *mint.Registry
+	Catalog  *catalog.Store
 	Minter   *chain.Minter
 	OrderTTL int
 }
@@ -69,6 +71,19 @@ func (s *Service) Place(ctx context.Context, req PlaceRequest) (*PlaceResponse, 
 	if req.Qty < 1 {
 		req.Qty = 1
 	}
+
+	if s.Catalog != nil {
+		col, ok := s.Catalog.Get(req.CollectionID)
+		if !ok {
+			return &PlaceResponse{Accepted: false, Reason: "COLLECTION_NOT_FOUND", LatencyMs: msSince(start)}, nil
+		}
+		if st := s.Catalog.SaleStatus(req.CollectionID, time.Now()); st != "ON_SALE" {
+			return &PlaceResponse{Accepted: false, Reason: st, LatencyMs: msSince(start)}, nil
+		}
+		if req.MaxPerUser < 1 {
+			req.MaxPerUser = col.MaxPerUser
+		}
+	}
 	if req.MaxPerUser < 1 {
 		req.MaxPerUser = s.Policy.Risk.DefaultMaxPerUser
 	}
@@ -82,8 +97,7 @@ func (s *Service) Place(ctx context.Context, req PlaceRequest) (*PlaceResponse, 
 
 	if s.Identity != nil {
 		if _, err := s.Identity.AssertEligible(req.UserID, s.Policy.Chain.RequireWalletBound, s.Policy.Chain.RequireKYC); err != nil {
-			reason := err.Error()
-			return &PlaceResponse{Accepted: false, Reason: reason, LatencyMs: msSince(start)}, nil
+			return &PlaceResponse{Accepted: false, Reason: err.Error(), LatencyMs: msSince(start)}, nil
 		}
 	}
 
@@ -118,10 +132,12 @@ func (s *Service) Place(ctx context.Context, req PlaceRequest) (*PlaceResponse, 
 		"ts":           time.Now().UnixMilli(),
 	})
 	if err := s.Broker.Publish(mq.Message{Topic: TopicMintOrder, Key: orderID, Body: body}); err != nil {
-		// Ideal: immediate Lua compensate on MQ_FULL (P0 path).
 		_, _ = s.Stock.Compensate(ctx, req.CollectionID, req.UserID, orderID, req.Qty)
 		s.Gate.Breaker.Observe(false)
 		return &PlaceResponse{Accepted: false, Reason: "MQ_FULL", LatencyMs: msSince(start)}, fmt.Errorf("publish: %w", err)
+	}
+	if s.Catalog != nil {
+		s.Catalog.AddAccepted(req.CollectionID, req.Qty)
 	}
 	s.Gate.Breaker.Observe(true)
 	return &PlaceResponse{
@@ -163,7 +179,7 @@ func (s *Service) handleMintMessage(ctx context.Context, msg mq.Message) error {
 		return err
 	}
 	if asset.TxHash != "" {
-		return nil // already settled
+		return nil
 	}
 	if s.Minter == nil {
 		return nil
@@ -177,7 +193,9 @@ func (s *Service) handleMintMessage(ctx context.Context, msg mq.Message) error {
 	})
 	if err != nil {
 		if errors.Is(err, chain.ErrMintExhausted) {
-			_, _ = s.Stock.Compensate(ctx, payload.CollectionID, payload.UserID, payload.OrderID, payload.Qty)
+			if _, cErr := s.Stock.Compensate(ctx, payload.CollectionID, payload.UserID, payload.OrderID, payload.Qty); cErr == nil && s.Catalog != nil {
+				s.Catalog.AddAccepted(payload.CollectionID, -payload.Qty)
+			}
 		}
 		return err
 	}

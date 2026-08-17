@@ -9,35 +9,42 @@ import (
 
 // Asset represents a uniquely owned digital collectible after mint/confirmation.
 type Asset struct {
-	TokenID      string
-	CollectionID string
-	OwnerID      string
-	Wallet       string
-	TxHash       string
-	SettledAt    time.Time
+	OrderID      string    `json:"orderId"`
+	TokenID      string    `json:"tokenId"`
+	CollectionID string    `json:"collectionId"`
+	OwnerID      string    `json:"ownerId"`
+	Wallet       string    `json:"wallet"`
+	TxHash       string    `json:"txHash"`
+	SettledAt    time.Time `json:"settledAt,omitempty"`
 }
 
 // PendingTransfer is a secondary-market trade awaiting batch on-chain settle.
 type PendingTransfer struct {
-	OrderID   string
-	From      string
-	To        string
-	CreatedAt time.Time
+	TradeID    string
+	OrderID    string
+	TokenID    string
+	From       string
+	To         string
+	FromWallet string
+	ToWallet   string
+	CreatedAt  time.Time
 }
 
 // Registry is the off-chain ownership ledger with uniqueness guarantees.
 type Registry struct {
-	mu       sync.RWMutex
-	byID     map[string]Asset
-	nextID   int64
-	pending  []PendingTransfer
-	frozen   map[string]bool // collection freeze on reconcile miss
+	mu      sync.RWMutex
+	byID    map[string]Asset // orderID -> asset
+	byToken map[string]string
+	nextID  int64
+	pending []PendingTransfer
+	frozen  map[string]bool // collection freeze on reconcile miss
 }
 
 func NewRegistry() *Registry {
 	return &Registry{
-		byID:   make(map[string]Asset),
-		frozen: make(map[string]bool),
+		byID:    make(map[string]Asset),
+		byToken: make(map[string]string),
+		frozen:  make(map[string]bool),
 	}
 }
 
@@ -65,12 +72,14 @@ func (r *Registry) ConfirmMint(_ context.Context, orderID, collectionID, ownerID
 	}
 	r.nextID++
 	a := Asset{
+		OrderID:      orderID,
 		TokenID:      fmt.Sprintf("%s-%d", collectionID, r.nextID),
 		CollectionID: collectionID,
 		OwnerID:      ownerID,
 		Wallet:       wallet,
 	}
 	r.byID[orderID] = a
+	r.byToken[a.TokenID] = orderID
 	return a, nil
 }
 
@@ -95,6 +104,29 @@ func (r *Registry) GetByOrder(orderID string) (Asset, bool) {
 	return a, ok
 }
 
+func (r *Registry) GetByToken(tokenID string) (Asset, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	oid, ok := r.byToken[tokenID]
+	if !ok {
+		return Asset{}, false
+	}
+	a, ok := r.byID[oid]
+	return a, ok
+}
+
+func (r *Registry) ListByOwner(ownerID string) []Asset {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Asset, 0)
+	for _, a := range r.byID {
+		if a.OwnerID == ownerID {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 func (r *Registry) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -114,7 +146,7 @@ func (r *Registry) CountByCollection(collectionID string) int {
 }
 
 // Transfer moves secondary-market ownership off-chain and queues batch settle.
-func (r *Registry) Transfer(orderID, from, to string) error {
+func (r *Registry) Transfer(orderID, from, to, toWallet, tradeID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	a, ok := r.byID[orderID]
@@ -124,10 +156,27 @@ func (r *Registry) Transfer(orderID, from, to string) error {
 	if a.OwnerID != from {
 		return fmt.Errorf("owner mismatch")
 	}
+	if to == from {
+		return fmt.Errorf("self transfer")
+	}
+	fromWallet := a.Wallet
 	a.OwnerID = to
+	if toWallet != "" {
+		a.Wallet = toWallet
+	}
 	r.byID[orderID] = a
+	if tradeID == "" {
+		tradeID = fmt.Sprintf("%s-%d", orderID, time.Now().UnixNano())
+	}
 	r.pending = append(r.pending, PendingTransfer{
-		OrderID: orderID, From: from, To: to, CreatedAt: time.Now().UTC(),
+		TradeID:    tradeID,
+		OrderID:    orderID,
+		TokenID:    a.TokenID,
+		From:       from,
+		To:         to,
+		FromWallet: fromWallet,
+		ToWallet:   a.Wallet,
+		CreatedAt:  time.Now().UTC(),
 	})
 	return nil
 }
@@ -151,4 +200,13 @@ func (r *Registry) PendingCount() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.pending)
+}
+
+func (r *Registry) Requeue(items []PendingTransfer) {
+	if len(items) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pending = append(items, r.pending...)
 }

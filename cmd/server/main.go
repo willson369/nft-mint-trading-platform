@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 	"net/http"
 	"os"
@@ -11,14 +10,20 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/willson369/nft-mint-trading-platform/internal/catalog"
 	"github.com/willson369/nft-mint-trading-platform/internal/chain"
 	"github.com/willson369/nft-mint-trading-platform/internal/gateway"
+	"github.com/willson369/nft-mint-trading-platform/internal/httpapi"
 	"github.com/willson369/nft-mint-trading-platform/internal/identity"
 	"github.com/willson369/nft-mint-trading-platform/internal/inventory"
+	"github.com/willson369/nft-mint-trading-platform/internal/lock"
+	"github.com/willson369/nft-mint-trading-platform/internal/market"
 	"github.com/willson369/nft-mint-trading-platform/internal/mint"
 	"github.com/willson369/nft-mint-trading-platform/internal/mq"
 	"github.com/willson369/nft-mint-trading-platform/internal/order"
 	"github.com/willson369/nft-mint-trading-platform/internal/policy"
+	"github.com/willson369/nft-mint-trading-platform/internal/reconcile"
+	"github.com/willson369/nft-mint-trading-platform/internal/settle"
 )
 
 func main() {
@@ -34,81 +39,54 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	dlock, err := lock.New(rdb)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	broker := mq.NewBroker(ideal.Ops.MQCapacity)
 	reg := mint.NewRegistry()
 	dir := identity.NewDirectory()
+	cat := catalog.NewStore()
 	sim := chain.NewSimulator(ideal.Chain)
 	minter := chain.NewMinter(sim, ideal.Chain)
 	gate := gateway.NewGateFromPolicy(ideal.Risk)
 
-	svc := order.NewService(ideal, gate, stock, broker, dir, reg, minter)
-	svc.StartAsyncPersist(ctx, ideal.Ops.MQWorkers)
+	orders := order.NewService(ideal, gate, stock, broker, dir, reg, minter)
+	orders.Catalog = cat
+	orders.StartAsyncPersist(ctx, ideal.Ops.MQWorkers)
+
+	mkt := market.NewService(ideal, reg, dir, gate, dlock)
+	sw := &settle.Worker{Policy: ideal.Chain, Reg: reg, Minter: minter, Log: log.Default()}
+	go sw.Loop(ctx)
+
+	chk := &reconcile.Checker{
+		Policy: ideal.Ops, Stock: stock, Reg: reg, Broker: broker, Catalog: cat, Log: log.Default(),
+	}
+	go chk.Loop(ctx, nil)
 
 	go (&gateway.BlacklistSync{
 		Gate: gate, Interval: ideal.Risk.BlacklistRefresh,
-		Fetch: func() []string { return nil }, // wire risk mid-platform here
+		Fetch: func() []string { return nil },
 	}).Run(ctx.Done())
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
-	mux.HandleFunc("/admin/seed", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			CollectionID string `json:"collectionId"`
-			Qty          int64  `json:"qty"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		if err := stock.SeedStock(r.Context(), body.CollectionID, body.Qty); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-	})
-	mux.HandleFunc("/admin/identity", func(w http.ResponseWriter, r *http.Request) {
-		var p identity.Profile
-		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		dir.Upsert(p)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-	})
-	mux.HandleFunc("/v1/mint/place", func(w http.ResponseWriter, r *http.Request) {
-		var req order.PlaceRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		if req.IP == "" {
-			req.IP = r.RemoteAddr
-		}
-		res, err := svc.Place(r.Context(), req)
-		if err != nil && (res == nil || res.Reason != "MQ_FULL") {
-			http.Error(w, err.Error(), 500)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(res)
-	})
-	mux.HandleFunc("/v1/stats", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"mq":     broker.Stats(),
-			"minted": reg.Count(),
-			"policy": ideal,
-		})
-	})
-	mux.HandleFunc("/v1/policy", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(ideal)
-	})
+	api := &httpapi.API{
+		Policy:    ideal,
+		Catalog:   cat,
+		Stock:     stock,
+		Orders:    orders,
+		Market:    mkt,
+		Identity:  dir,
+		Registry:  reg,
+		Broker:    broker,
+		Gate:      gate,
+		Settle:    sw,
+		Reconcile: chk,
+	}
 
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
-		log.Printf("listening on %s redis=%s (ideal policy loaded)", addr, redisAddr)
+		log.Printf("listening on %s redis=%s", addr, redisAddr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
