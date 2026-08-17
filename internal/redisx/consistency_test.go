@@ -2,6 +2,7 @@ package redisx_test
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -25,12 +26,14 @@ func TestZSetBitMapHyperLogLog(t *testing.T) {
 	}
 	defer c.Close()
 	ctx := context.Background()
-	room := "room-ut-structures"
+	room := fmt.Sprintf("room-ut-structures-%d", time.Now().UnixNano())
+	day := fmt.Sprintf("testday-%d", time.Now().UnixNano())
+	userID := uint64(time.Now().UnixNano()%1_000_000) + 1
 
 	if err := c.UpdateScore(ctx, room, "power", "p1", 1200); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.IncrScore(ctx, room, "power", "p2", 800); err != nil {
+	if err := c.UpdateScore(ctx, room, "power", "p2", 800); err != nil {
 		t.Fatal(err)
 	}
 	top, err := c.TopN(ctx, room, "power", 10)
@@ -38,12 +41,11 @@ func TestZSetBitMapHyperLogLog(t *testing.T) {
 		t.Fatalf("leaderboard unexpected: %+v err=%v", top, err)
 	}
 
-	day := time.Now().UTC().Format("2006-01-02")
-	first, err := c.CheckIn(ctx, day, 42)
+	first, err := c.CheckIn(ctx, day, userID)
 	if err != nil || !first {
 		t.Fatalf("first checkin: first=%v err=%v", first, err)
 	}
-	again, err := c.CheckIn(ctx, day, 42)
+	again, err := c.CheckIn(ctx, day, userID)
 	if err != nil || again {
 		t.Fatalf("second checkin should not be first: again=%v err=%v", again, err)
 	}
@@ -146,9 +148,9 @@ func TestLogicalReplicaFailoverConsistency(t *testing.T) {
 	}
 	defer c.Close()
 	ctx := context.Background()
-
-	primaryRoom := "cluster-primary"
-	replicaRoom := "cluster-replica"
+	suffix := time.Now().UnixNano()
+	primaryRoom := fmt.Sprintf("cluster-primary-%d", suffix)
+	replicaRoom := fmt.Sprintf("cluster-replica-%d", suffix)
 	_ = c.UpdateScore(ctx, primaryRoom, "power", "alpha", 99)
 	_ = c.UpdateScore(ctx, primaryRoom, "power", "beta", 42)
 

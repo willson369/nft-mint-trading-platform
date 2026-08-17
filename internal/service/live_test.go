@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -83,13 +84,14 @@ func TestPlaceBetUpdatesOddsBoard(t *testing.T) {
 	}
 	_ = svc.StartConsumers(context.Background())
 
+	room := fmt.Sprintf("bet-room-%d", time.Now().UnixNano())
 	err = svc.PlaceBet(context.Background(), service.BetEvent{
-		RoomID: "bet-room", UserID: "u", Option: "A", Amount: 10, Odds: 1.9,
+		RoomID: room, UserID: "u", Option: "A", Amount: 10, Odds: 1.9,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	top, err := rdb.TopN(context.Background(), "bet-room", "odds", 5)
+	top, err := rdb.TopN(context.Background(), room, "odds", 5)
 	if err != nil || len(top) == 0 || top[0].Member != "A" {
 		t.Fatalf("odds board: %+v err=%v", top, err)
 	}
