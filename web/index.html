@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live Interaction Demo</title>
+  <style>
+    :root {
+      --bg0: #0b1220;
+      --bg1: #132033;
+      --ink: #e8eef7;
+      --muted: #9bb0c9;
+      --accent: #3dd6c6;
+      --warn: #f0a202;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; color: var(--ink);
+      font-family: "Segoe UI", "PingFang SC", sans-serif;
+      background:
+        radial-gradient(1200px 600px at 10% -10%, #1d3b5a 0%, transparent 55%),
+        radial-gradient(900px 500px at 100% 0%, #164e4a 0%, transparent 50%),
+        linear-gradient(160deg, var(--bg0), var(--bg1));
+    }
+    main { max-width: 720px; margin: 0 auto; padding: 2.5rem 1.25rem 3rem; }
+    h1 { font-size: clamp(1.8rem, 4vw, 2.6rem); letter-spacing: -0.02em; margin: 0 0 .4rem; }
+    p.lead { color: var(--muted); margin: 0 0 1.5rem; }
+    .row { display: flex; gap: .6rem; flex-wrap: wrap; margin-bottom: .8rem; }
+    input, button {
+      border: 1px solid #2b3f5a; background: #0f1a2b; color: var(--ink);
+      border-radius: 8px; padding: .65rem .9rem; font-size: 0.95rem;
+    }
+    input { flex: 1; min-width: 140px; }
+    button {
+      background: linear-gradient(135deg, #1fa8a0, #2f6fed); border: none; cursor: pointer;
+      font-weight: 600;
+    }
+    button.secondary { background: #243447; }
+    #status { color: var(--accent); font-size: .9rem; margin-bottom: 1rem; }
+    #log {
+      height: 360px; overflow: auto; padding: 1rem; border-radius: 12px;
+      background: rgba(8, 14, 24, .7); border: 1px solid #243447;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem;
+      white-space: pre-wrap;
+    }
+    .line-warn { color: var(--warn); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>LivePulse</h1>
+    <p class="lead">WebSocket 弹幕演示：支持断线自动重连（指数退避）。</p>
+    <div class="row">
+      <input id="room" value="demo-room" placeholder="roomId" />
+      <input id="api" value="http://127.0.0.1:8080" placeholder="API base" />
+      <button id="connect">连接</button>
+      <button id="disconnect" class="secondary">断开</button>
+    </div>
+    <div class="row">
+      <input id="text" placeholder="发弹幕…" />
+      <button id="send">发送</button>
+      <button id="like" class="secondary">点赞</button>
+    </div>
+    <div id="status">未连接</div>
+    <div id="log"></div>
+  </main>
+  <script>
+    const logEl = document.getElementById("log");
+    const statusEl = document.getElementById("status");
+    let ws = null;
+    let manualClose = false;
+    let attempt = 0;
+    let timer = null;
+
+    function log(msg, warn) {
+      const line = document.createElement("div");
+      if (warn) line.className = "line-warn";
+      line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+      logEl.prepend(line);
+    }
+
+    function wsURL() {
+      const base = document.getElementById("api").value.replace(/\/$/, "");
+      const room = encodeURIComponent(document.getElementById("room").value);
+      const u = new URL(base);
+      u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+      u.pathname = "/ws";
+      u.search = `roomId=${room}`;
+      return u.toString();
+    }
+
+    function connect() {
+      manualClose = false;
+      clearTimeout(timer);
+      ws = new WebSocket(wsURL());
+      statusEl.textContent = "连接中…";
+      ws.onopen = () => {
+        attempt = 0;
+        statusEl.textContent = "已连接";
+        log("connected");
+      };
+      ws.onmessage = (ev) => log("← " + ev.data);
+      ws.onclose = () => {
+        statusEl.textContent = "已断开";
+        log("disconnected", true);
+        if (!manualClose) scheduleReconnect();
+      };
+      ws.onerror = () => log("socket error", true);
+    }
+
+    function scheduleReconnect() {
+      attempt += 1;
+      const delay = Math.min(10000, 200 * Math.pow(2, attempt - 1));
+      statusEl.textContent = `${delay}ms 后重连 (#${attempt})`;
+      log(`reconnect in ${delay}ms`, true);
+      timer = setTimeout(connect, delay);
+    }
+
+    document.getElementById("connect").onclick = connect;
+    document.getElementById("disconnect").onclick = () => {
+      manualClose = true;
+      clearTimeout(timer);
+      ws && ws.close();
+    };
+    document.getElementById("send").onclick = async () => {
+      const base = document.getElementById("api").value.replace(/\/$/, "");
+      const room = document.getElementById("room").value;
+      const content = document.getElementById("text").value || "hello";
+      await fetch(`${base}/api/v1/rooms/${room}/danmaku`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: "web", content }),
+      });
+      document.getElementById("text").value = "";
+    };
+    document.getElementById("like").onclick = async () => {
+      const base = document.getElementById("api").value.replace(/\/$/, "");
+      const room = document.getElementById("room").value;
+      await fetch(`${base}/api/v1/rooms/${room}/likes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: "web", count: 1 }),
+      });
+    };
+  </script>
+</body>
+</html>
