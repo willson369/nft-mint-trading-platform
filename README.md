@@ -1,34 +1,38 @@
 # nft-mint-trading-platform
 
-数字藏品铸造 / 二级流转平台核心能力：**高并发抢购防超卖**（Redis + Lua 原子扣减）+ **RocketMQ 语义削峰** + **网关布隆过滤 / 限流**。
+数字藏品铸造 / 二级流转：**Redis+Lua 防超卖**、**MQ 削峰**、**理想风控/链上契约已固化**。
 
 ## Quick start
 
 ```bash
-# 单元 + 压测（使用 miniredis，无需外部依赖）
-go test ./internal/inventory/ -count=1 -v
-go test ./test/stress/ -count=1 -v -timeout 60s
+export GOTOOLCHAIN=local
+go test ./... -count=1
+# 或
+./scripts/run-tests.sh
 
-# 对接真实 Redis 时启动 API
 REDIS_ADDR=127.0.0.1:6379 go run ./cmd/server
 ```
+
+## Ideal defaults
+
+见 `internal/policy/defaults.go` 与 `docs/decisions.md`：
+
+- 链：`safeMint` + Transfer 回执，失败 3 次后回补库存
+- 风控：布隆 N=2e6/FP=0.1%，实例 8000 QPS，用户/IP/设备 5/50/10
+- 前置：强制钱包 + KYC
+- 二级：中心化撮合 + 5 分钟/500 笔批量上链
 
 ## Layout
 
 | Path | Role |
 |------|------|
-| `lua/deduct_inventory.lua` | 库存扣减 + 资格校验原子脚本 |
-| `internal/inventory` | Redis Lua 封装与并发单测 |
-| `internal/mq` | RocketMQ 本地抽象（可替换为正式 SDK） |
-| `internal/gateway` | Sentinel 语义限流 + 布隆拦截 |
-| `internal/order` | 热路径：Gate → Deduct → MQ |
-| `internal/mint` | 离线确权账本 / 二级转移 |
-| `test/stress` | MQ 积压压测 |
-| `docs/architecture.md` | 调研 / 需求 / 方案 |
-| `docs/open-questions.md` | 合约接口与合规阈值（待人工确认） |
-
-## Design snapshot
-
-热路径在 Lua 内完成扣库存与限购，成功后投递 MQ 异步落库/铸造，同步响应目标压缩到毫秒级；网关布隆过滤器拦截恶意刷单，限流保护后端。
-
-不确定项（链上合约交互、合规拦截阈值）见 `docs/open-questions.md`，请人工确认。
+| `lua/*.lua` | 扣减 / 回补原子脚本 |
+| `internal/policy` | 理想默认决策 |
+| `internal/chain` | 链上 mint 接口与 Simulator |
+| `internal/identity` | 钱包 / KYC |
+| `internal/gateway` | 布隆 + 多维限流 + 熔断 |
+| `internal/inventory` | Redis Lua |
+| `internal/order` | 热路径编排 |
+| `internal/mint` | 离线账本 + 待上链队列 |
+| `internal/reconcile` | 对账冻结 |
+| `docs/decisions.md` | 已拍板契约 |

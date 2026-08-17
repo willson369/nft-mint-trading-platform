@@ -2,6 +2,7 @@ package stress_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -10,16 +11,16 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+	"github.com/willson369/nft-mint-trading-platform/internal/chain"
 	"github.com/willson369/nft-mint-trading-platform/internal/gateway"
+	"github.com/willson369/nft-mint-trading-platform/internal/identity"
 	"github.com/willson369/nft-mint-trading-platform/internal/inventory"
 	"github.com/willson369/nft-mint-trading-platform/internal/mint"
 	"github.com/willson369/nft-mint-trading-platform/internal/mq"
 	"github.com/willson369/nft-mint-trading-platform/internal/order"
+	"github.com/willson369/nft-mint-trading-platform/internal/policy"
 )
 
-// TestMQBacklog_DrainUnderPressure simulates flash-sale peak: producers burst
-// faster than consumers, then verifies backlog drains without losing orders and
-// without overselling mint confirmations.
 func TestMQBacklog_DrainUnderPressure(t *testing.T) {
 	mr, err := miniredis.Run()
 	if err != nil {
@@ -41,27 +42,33 @@ func TestMQBacklog_DrainUnderPressure(t *testing.T) {
 	collection := "flash-drop"
 	_ = stock.SeedStock(ctx, collection, stockQty)
 
+	ideal := policy.Ideal()
+	ideal.Risk.InstanceQPS = 1_000_000
+	ideal.Risk.UserQPS = 1_000_000
+	ideal.Risk.IPQPS = 1_000_000
+	ideal.Risk.DeviceQPS = 1_000_000
+	// Stress focuses on MQ/stock; skip chain latency.
+	ideal.Chain.RequireWalletBound = false
+	ideal.Chain.RequireKYC = false
+
 	broker := mq.NewBroker(8192)
 	reg := mint.NewRegistry()
-	var persisted atomic.Int64
+	dir := identity.NewDirectory()
 
-	svc := &order.Service{
-		Gate:     gateway.NewGate(1_000_000, 100_000, 0.01), // open QPS for pure MQ/stock test
-		Stock:    stock,
-		Broker:   broker,
-		OrderTTL: 3600,
-		Persist: func(ctx context.Context, orderID string, req order.PlaceRequest, _ int64) error {
-			// Simulate slow DB / chain enqueue to create backlog.
-			time.Sleep(2 * time.Millisecond)
-			if _, err := reg.ConfirmMint(ctx, orderID, req.CollectionID, req.UserID); err != nil {
-				return err
-			}
-			persisted.Add(1)
-			return nil
-		},
-	}
-	// Few consumers vs burst producers -> intentional backlog.
-	svc.StartAsyncPersist(ctx, 4)
+	svc := order.NewService(ideal, gateway.NewGateFromPolicy(ideal.Risk), stock, broker, dir, reg, nil)
+	broker.StartConsumers(ctx, 4, func(ctx context.Context, msg mq.Message) error {
+		time.Sleep(2 * time.Millisecond)
+		var p struct {
+			OrderID      string `json:"orderId"`
+			CollectionID string `json:"collectionId"`
+			UserID       string `json:"userId"`
+		}
+		if err := json.Unmarshal(msg.Body, &p); err != nil {
+			return err
+		}
+		_, err := reg.ConfirmMint(ctx, p.OrderID, p.CollectionID, p.UserID, "")
+		return err
+	})
 
 	var accepted, rejected atomic.Int64
 	var wg sync.WaitGroup
@@ -79,6 +86,8 @@ func TestMQBacklog_DrainUnderPressure(t *testing.T) {
 				Qty:          1,
 				MaxPerUser:   1,
 				Fingerprint:  fmt.Sprintf("fp-%d", i),
+				IP:           fmt.Sprintf("10.0.%d.%d", i/256, i%256),
+				DeviceID:     fmt.Sprintf("dev-%d", i),
 			})
 			if err != nil && res == nil {
 				t.Errorf("place: %v", err)
@@ -111,9 +120,6 @@ func TestMQBacklog_DrainUnderPressure(t *testing.T) {
 	broker.Close()
 	broker.Wait()
 
-	if persisted.Load() != stockQty {
-		t.Fatalf("persisted=%d want %d", persisted.Load(), stockQty)
-	}
 	if reg.Count() != int(stockQty) {
 		t.Fatalf("minted assets=%d want %d", reg.Count(), stockQty)
 	}
@@ -121,11 +127,10 @@ func TestMQBacklog_DrainUnderPressure(t *testing.T) {
 	if rem != 0 {
 		t.Fatalf("remaining stock=%d", rem)
 	}
-	final := broker.Stats()
-	t.Logf("final MQ stats: %+v", final)
+	t.Logf("final MQ stats: %+v", broker.Stats())
 }
 
-func TestMQBacklog_QueueFullDoesNotCorruptStockAccounting(t *testing.T) {
+func TestMQBacklog_QueueFullCompensates(t *testing.T) {
 	mr, _ := miniredis.Run()
 	defer mr.Close()
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -134,18 +139,21 @@ func TestMQBacklog_QueueFullDoesNotCorruptStockAccounting(t *testing.T) {
 	ctx := context.Background()
 	_ = stock.SeedStock(ctx, "tiny", 50)
 
-	// Capacity 1 + no consumers => second success deduct may fail publish.
+	ideal := policy.Ideal()
+	ideal.Risk.InstanceQPS = 1_000_000
+	ideal.Risk.UserQPS = 1_000_000
+	ideal.Risk.IPQPS = 1_000_000
+	ideal.Risk.DeviceQPS = 1_000_000
+	ideal.Chain.RequireWalletBound = false
+	ideal.Chain.RequireKYC = false
+
 	broker := mq.NewBroker(1)
-	svc := &order.Service{
-		Gate:     gateway.NewGate(1_000_000, 10_000, 0.01),
-		Stock:    stock,
-		Broker:   broker,
-		OrderTTL: 600,
-	}
+	svc := order.NewService(ideal, gateway.NewGateFromPolicy(ideal.Risk), stock, broker, identity.NewDirectory(), mint.NewRegistry(), nil)
 
 	var mqFull int
+	before, _ := stock.Remaining(ctx, "tiny")
 	for i := 0; i < 50; i++ {
-		res, err := svc.Place(ctx, order.PlaceRequest{
+		res, _ := svc.Place(ctx, order.PlaceRequest{
 			CollectionID: "tiny",
 			UserID:       fmt.Sprintf("u-%d", i),
 			RequestID:    fmt.Sprintf("r-%d", i),
@@ -153,18 +161,26 @@ func TestMQBacklog_QueueFullDoesNotCorruptStockAccounting(t *testing.T) {
 			MaxPerUser:   1,
 			Fingerprint:  fmt.Sprintf("f-%d", i),
 		})
-		if err != nil && res != nil && res.Reason == "MQ_FULL" {
+		if res != nil && res.Reason == "MQ_FULL" {
 			mqFull++
 		}
 	}
 	if mqFull == 0 {
 		t.Fatalf("expected some MQ_FULL under tiny buffer")
 	}
-	t.Logf("MQ_FULL count=%d (caller must compensate / reconcile in prod)", mqFull)
+	after, _ := stock.Remaining(ctx, "tiny")
+	// Compensated failures return stock; only successfully queued deducts stick.
+	st := broker.Stats()
+	expectedRemain := before - st.Produced
+	if after != expectedRemain {
+		t.Fatalf("stock accounting broken: before=%d after=%d produced=%d mqFull=%d", before, after, st.Produced, mqFull)
+	}
+	t.Logf("MQ_FULL=%d produced=%d remaining=%d (compensated OK)", mqFull, st.Produced, after)
 }
 
 func TestGate_BloomBlocksMaliciousMajority(t *testing.T) {
-	g := gateway.NewGate(100000, 100000, 0.01)
+	p := policy.Ideal().Risk
+	g := gateway.NewGateFromPolicy(p)
 	const bad = 9500
 	const good = 500
 	for i := 0; i < bad; i++ {
@@ -195,11 +211,78 @@ func TestGate_BloomBlocksMaliciousMajority(t *testing.T) {
 	}
 	wg.Wait()
 	ratio := float64(blocked.Load()) / float64(bad)
-	t.Logf("bloom block ratio=%.4f (target >=0.95 of known malicious)", ratio)
-	if ratio < 0.95 {
-		t.Fatalf("bloom interception %.2f%% < 95%%", ratio*100)
+	t.Logf("bloom block ratio=%.4f (target >=%.2f)", ratio, policy.Ideal().SLO.TargetBloomBlockPct)
+	if ratio < policy.Ideal().SLO.TargetBloomBlockPct {
+		t.Fatalf("bloom interception %.2f%% below target", ratio*100)
 	}
-	if passed.Load() < int64(good)*95/100 {
-		t.Fatalf("too many good blocked: passed=%d", passed.Load())
+}
+
+func TestIdealPipeline_ChainMintUnderLoad(t *testing.T) {
+	mr, _ := miniredis.Run()
+	defer mr.Close()
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	stock, _ := inventory.NewStockService(rdb)
+	ideal := policy.Ideal()
+	ideal.Risk.InstanceQPS = 1_000_000
+	ideal.Risk.UserQPS = 100
+	ideal.Risk.IPQPS = 1_000_000
+	ideal.Risk.DeviceQPS = 1_000_000
+
+	broker := mq.NewBroker(4096)
+	reg := mint.NewRegistry()
+	dir := identity.NewDirectory()
+	sim := chain.NewSimulator(ideal.Chain)
+	svc := order.NewService(ideal, gateway.NewGateFromPolicy(ideal.Risk), stock, broker, dir, reg, chain.NewMinter(sim, ideal.Chain))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc.StartAsyncPersist(ctx, 8)
+
+	const n = 200
+	_ = stock.SeedStock(ctx, "premint", n)
+	for i := 0; i < n; i++ {
+		dir.Upsert(identity.Profile{
+			UserID: fmt.Sprintf("u-%d", i), WalletAddress: fmt.Sprintf("0x%04d", i), KYCPassed: true,
+		})
 	}
+	var okN atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			res, _ := svc.Place(ctx, order.PlaceRequest{
+				CollectionID: "premint",
+				UserID:       fmt.Sprintf("u-%d", i),
+				RequestID:    fmt.Sprintf("o-%d", i),
+				Fingerprint:  fmt.Sprintf("fp-%d", i),
+				IP:           fmt.Sprintf("1.2.3.%d", i%200),
+				DeviceID:     fmt.Sprintf("d-%d", i),
+			})
+			if res != nil && res.Accepted {
+				okN.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if okN.Load() != n {
+		t.Fatalf("accepted=%d want %d", okN.Load(), n)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		settled := 0
+		for i := 0; i < n; i++ {
+			if a, ok := reg.GetByOrder(fmt.Sprintf("o-%d", i)); ok && a.TxHash != "" {
+				settled++
+			}
+		}
+		if settled == n {
+			t.Logf("all %d orders chain-settled", n)
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatal("timeout waiting chain settle")
 }

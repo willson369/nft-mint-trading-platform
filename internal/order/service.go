@@ -3,13 +3,18 @@ package order
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/willson369/nft-mint-trading-platform/internal/chain"
 	"github.com/willson369/nft-mint-trading-platform/internal/gateway"
+	"github.com/willson369/nft-mint-trading-platform/internal/identity"
 	"github.com/willson369/nft-mint-trading-platform/internal/inventory"
+	"github.com/willson369/nft-mint-trading-platform/internal/mint"
 	"github.com/willson369/nft-mint-trading-platform/internal/mq"
+	"github.com/willson369/nft-mint-trading-platform/internal/policy"
 )
 
 const TopicMintOrder = "nft-mint-order"
@@ -21,6 +26,8 @@ type PlaceRequest struct {
 	Qty          int64
 	MaxPerUser   int64
 	Fingerprint  string
+	IP           string
+	DeviceID     string
 }
 
 type PlaceResponse struct {
@@ -31,16 +38,27 @@ type PlaceResponse struct {
 	Remaining int64
 }
 
-type PersistFunc func(ctx context.Context, orderID string, req PlaceRequest, remaining int64) error
-
-// Service is the hot path: gate -> Redis Lua deduct -> MQ async persist.
+// Service is the ideal hot path: identity → gate → Lua deduct → MQ.
 type Service struct {
-	Gate       *gateway.Gate
-	Stock      *inventory.StockService
-	Broker     *mq.Broker
-	OrderTTL   int
-	Persist    PersistFunc
-	OnAccepted func(orderID string, req PlaceRequest)
+	Policy   policy.IdealDefaults
+	Gate     *gateway.Gate
+	Stock    *inventory.StockService
+	Broker   *mq.Broker
+	Identity *identity.Directory
+	Registry *mint.Registry
+	Minter   *chain.Minter
+	OrderTTL int
+}
+
+func NewService(p policy.IdealDefaults, gate *gateway.Gate, stock *inventory.StockService, broker *mq.Broker, id *identity.Directory, reg *mint.Registry, minter *chain.Minter) *Service {
+	ttl := p.Ops.OrderTTLSec
+	if ttl <= 0 {
+		ttl = 3600
+	}
+	return &Service{
+		Policy: p, Gate: gate, Stock: stock, Broker: broker,
+		Identity: id, Registry: reg, Minter: minter, OrderTTL: ttl,
+	}
 }
 
 func (s *Service) Place(ctx context.Context, req PlaceRequest) (*PlaceResponse, error) {
@@ -52,10 +70,31 @@ func (s *Service) Place(ctx context.Context, req PlaceRequest) (*PlaceResponse, 
 		req.Qty = 1
 	}
 	if req.MaxPerUser < 1 {
+		req.MaxPerUser = s.Policy.Risk.DefaultMaxPerUser
+	}
+	if req.MaxPerUser < 1 {
 		req.MaxPerUser = 1
 	}
 
-	if ok, reason := s.Gate.Admit(req.Fingerprint); !ok {
+	if s.Registry != nil && s.Registry.IsFrozen(req.CollectionID) {
+		return &PlaceResponse{Accepted: false, Reason: "COLLECTION_FROZEN", LatencyMs: msSince(start)}, nil
+	}
+
+	if s.Identity != nil {
+		if _, err := s.Identity.AssertEligible(req.UserID, s.Policy.Chain.RequireWalletBound, s.Policy.Chain.RequireKYC); err != nil {
+			reason := err.Error()
+			return &PlaceResponse{Accepted: false, Reason: reason, LatencyMs: msSince(start)}, nil
+		}
+	}
+
+	ok, reason := s.Gate.AdmitDim(gateway.AdmitRequest{
+		Fingerprint: req.Fingerprint,
+		UserID:      req.UserID,
+		IP:          req.IP,
+		DeviceID:    req.DeviceID,
+	})
+	if !ok {
+		s.Gate.Breaker.Observe(false)
 		return &PlaceResponse{Accepted: false, Reason: reason, LatencyMs: msSince(start)}, nil
 	}
 
@@ -65,6 +104,7 @@ func (s *Service) Place(ctx context.Context, req PlaceRequest) (*PlaceResponse, 
 		if res != nil {
 			code = res.Code
 		}
+		s.Gate.Breaker.Observe(false)
 		return &PlaceResponse{Accepted: false, Reason: code, LatencyMs: msSince(start)}, nil
 	}
 
@@ -78,12 +118,12 @@ func (s *Service) Place(ctx context.Context, req PlaceRequest) (*PlaceResponse, 
 		"ts":           time.Now().UnixMilli(),
 	})
 	if err := s.Broker.Publish(mq.Message{Topic: TopicMintOrder, Key: orderID, Body: body}); err != nil {
-		// Stock already deducted; production would compensate via reverse Lua / reconcile job.
-		return &PlaceResponse{Accepted: false, Reason: "MQ_FULL", LatencyMs: msSince(start), Remaining: res.Remaining}, fmt.Errorf("publish: %w", err)
+		// Ideal: immediate Lua compensate on MQ_FULL (P0 path).
+		_, _ = s.Stock.Compensate(ctx, req.CollectionID, req.UserID, orderID, req.Qty)
+		s.Gate.Breaker.Observe(false)
+		return &PlaceResponse{Accepted: false, Reason: "MQ_FULL", LatencyMs: msSince(start)}, fmt.Errorf("publish: %w", err)
 	}
-	if s.OnAccepted != nil {
-		s.OnAccepted(orderID, req)
-	}
+	s.Gate.Breaker.Observe(true)
 	return &PlaceResponse{
 		Accepted:  true,
 		OrderID:   orderID,
@@ -92,30 +132,56 @@ func (s *Service) Place(ctx context.Context, req PlaceRequest) (*PlaceResponse, 
 	}, nil
 }
 
-// StartAsyncPersist wires MQ consumers to durable write (DB / chain enqueue).
+// StartAsyncPersist: off-chain mint ledger → on-chain safeMint with retry → compensate on exhaust.
 func (s *Service) StartAsyncPersist(ctx context.Context, workers int) {
-	persist := s.Persist
-	if persist == nil {
-		persist = func(context.Context, string, PlaceRequest, int64) error { return nil }
+	s.Broker.StartConsumers(ctx, workers, s.handleMintMessage)
+}
+
+func (s *Service) handleMintMessage(ctx context.Context, msg mq.Message) error {
+	var payload struct {
+		OrderID      string `json:"orderId"`
+		CollectionID string `json:"collectionId"`
+		UserID       string `json:"userId"`
+		Qty          int64  `json:"qty"`
 	}
-	s.Broker.StartConsumers(ctx, workers, func(ctx context.Context, msg mq.Message) error {
-		var payload struct {
-			OrderID      string `json:"orderId"`
-			CollectionID string `json:"collectionId"`
-			UserID       string `json:"userId"`
-			Qty          int64  `json:"qty"`
-			Remaining    int64  `json:"remaining"`
+	if err := json.Unmarshal(msg.Body, &payload); err != nil {
+		return err
+	}
+	if payload.Qty < 1 {
+		payload.Qty = 1
+	}
+
+	wallet := ""
+	if s.Identity != nil {
+		if p, ok := s.Identity.Get(payload.UserID); ok {
+			wallet = p.WalletAddress
 		}
-		if err := json.Unmarshal(msg.Body, &payload); err != nil {
-			return err
-		}
-		return persist(ctx, payload.OrderID, PlaceRequest{
-			CollectionID: payload.CollectionID,
-			UserID:       payload.UserID,
-			RequestID:    payload.OrderID,
-			Qty:          payload.Qty,
-		}, payload.Remaining)
+	}
+
+	asset, err := s.Registry.ConfirmMint(ctx, payload.OrderID, payload.CollectionID, payload.UserID, wallet)
+	if err != nil {
+		return err
+	}
+	if asset.TxHash != "" {
+		return nil // already settled
+	}
+	if s.Minter == nil {
+		return nil
+	}
+
+	rcpt, err := s.Minter.MintWithRetry(ctx, chain.MintRequest{
+		OrderID:      payload.OrderID,
+		CollectionID: payload.CollectionID,
+		TokenID:      asset.TokenID,
+		ToAddress:    wallet,
 	})
+	if err != nil {
+		if errors.Is(err, chain.ErrMintExhausted) {
+			_, _ = s.Stock.Compensate(ctx, payload.CollectionID, payload.UserID, payload.OrderID, payload.Qty)
+		}
+		return err
+	}
+	return s.Registry.AttachTxHash(payload.OrderID, rcpt.TxHash)
 }
 
 func msSince(t time.Time) int64 {
